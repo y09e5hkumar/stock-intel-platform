@@ -2,8 +2,10 @@
 
 An end-to-end machine learning pipeline that combines financial news sentiment analysis with technical stock indicators to predict next-day price direction — with full model explainability via SHAP.
 
-**Live demo:** [add your Streamlit Cloud URL here after deployment]
+**Live demo:** [stock-intel-platform.streamlit.app](https://stock-intel-platform.streamlit.app)
 
+
+![Dashboard Screenshot](assets/dashboard_screenshot.png)
 ---
 
 ## Overview
