@@ -3,3 +3,10 @@ toolbarMode = "minimal"
 
 [server]
 fileWatcherType = "poll"
+
+[theme]
+base = "dark"
+primaryColor = "#00f2fe"
+backgroundColor = "#0b0e14"
+secondaryBackgroundColor = "#131822"
+textColor = "#e5e7eb"
