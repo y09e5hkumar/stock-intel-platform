@@ -1,4 +1,14 @@
 import os
+
+# Pin native thread pools to 1 before torch/xgboost/shap load their OpenMP
+# runtimes. Without this, importing torch alongside shap's TreeExplainer
+# segfaults (or deadlocks) on macOS due to conflicting bundled libomp copies.
+os.environ.setdefault("OMP_NUM_THREADS", "1")
+os.environ.setdefault("MKL_NUM_THREADS", "1")
+os.environ.setdefault("OPENBLAS_NUM_THREADS", "1")
+os.environ.setdefault("VECLIB_MAXIMUM_THREADS", "1")
+os.environ.setdefault("KMP_DUPLICATE_LIB_OK", "TRUE")
+
 import streamlit as st
 import pandas as pd
 import numpy as np
@@ -6,8 +16,6 @@ import joblib
 import shap
 import plotly.graph_objects as go
 from plotly.subplots import make_subplots
-import torch
-from transformers import AutoTokenizer, AutoModelForSequenceClassification
 import yfinance as yf
 from datetime import datetime, timedelta
 
@@ -16,7 +24,6 @@ from datetime import datetime, timedelta
 # ==========================================
 st.set_page_config(
     page_title="AI Stock Intelligence Platform",
-    page_icon="📈",
     layout="wide",
     initial_sidebar_state="expanded",
 )
@@ -271,7 +278,26 @@ FEATURE_COLUMNS = [
 FINBERT_MODEL_NAME = "ProsusAI/finbert"
 
 # Ticker-to-company mapping for curated & popular stocks
+# NSE tickers use the ".NS" suffix that yfinance requires for Indian equities.
 POPULAR_STOCKS = {
+    "RELIANCE.NS": "Reliance Industries",
+    "TCS.NS": "Tata Consultancy Services",
+    "HDFCBANK.NS": "HDFC Bank",
+    "INFY.NS": "Infosys",
+    "ICICIBANK.NS": "ICICI Bank",
+    "SBIN.NS": "State Bank of India",
+    "BHARTIARTL.NS": "Bharti Airtel",
+    "ITC.NS": "ITC",
+    "LT.NS": "Larsen & Toubro",
+    "HINDUNILVR.NS": "Hindustan Unilever",
+    "KOTAKBANK.NS": "Kotak Mahindra Bank",
+    "BAJFINANCE.NS": "Bajaj Finance",
+    "MARUTI.NS": "Maruti Suzuki",
+    "ADANIENT.NS": "Adani Enterprises",
+    "TATAMOTORS.NS": "Tata Motors",
+    "SUNPHARMA.NS": "Sun Pharma",
+    "^NSEI": "Nifty 50",
+    "^BSESN": "BSE Sensex",
     "AAPL": "Apple",
     "MSFT": "Microsoft",
     "NVDA": "NVIDIA",
@@ -288,6 +314,12 @@ POPULAR_STOCKS = {
 
 def get_company_display_name(ticker: str) -> str:
     return POPULAR_STOCKS.get(ticker, ticker)
+
+def get_currency_symbol(ticker: str) -> str:
+    """NSE/BSE tickers and Indian indices are quoted in INR; everything else in USD."""
+    if ticker.endswith((".NS", ".BO")) or ticker in ("^NSEI", "^BSESN"):
+        return "₹"
+    return "$"
 
 def _compute_rsi(series, period=14):
     """Compute RSI using Wilder's exponential smoothing."""
@@ -428,6 +460,7 @@ def load_xgb_model():
 
 @st.cache_resource
 def load_finbert():
+    from transformers import AutoTokenizer, AutoModelForSequenceClassification
     tokenizer = AutoTokenizer.from_pretrained(FINBERT_MODEL_NAME)
     model = AutoModelForSequenceClassification.from_pretrained(FINBERT_MODEL_NAME)
     model.eval()
@@ -478,35 +511,43 @@ df_news_all = load_news_data()
 model = load_xgb_model()
 explainer = shap.TreeExplainer(model)
 
+# torch is imported here (after the SHAP explainer is built) because importing
+# it before shap.TreeExplainer() segfaults with this torch/shap build combo.
+# Runs at true module scope (not inside a cache_resource function) so it's
+# bound every script rerun, cache hit or not.
+import torch
+torch.set_num_threads(1)
+
 # ==========================================
 # SIDEBAR CONTROLS
 # ==========================================
-st.sidebar.image("https://img.icons8.com/neon/96/000000/line-chart.png", width=64)
-st.sidebar.title("Intel Platform")
+st.sidebar.image("LOGO/logo.png", width="stretch")
 
 # Multi-Stock Selector & Custom Ticker Option
 stock_options = list(POPULAR_STOCKS.keys()) + ["CUSTOM"]
 stock_choice = st.sidebar.selectbox(
-    "🎯 Select Tracked Stock",
+    "Select Tracked Stock",
     options=stock_options,
-    format_func=lambda x: f"{x} — {POPULAR_STOCKS[x]}" if x in POPULAR_STOCKS else "➕ Custom Stock Ticker...",
+    format_func=lambda x: f"{x} — {POPULAR_STOCKS[x]}" if x in POPULAR_STOCKS else "Custom Stock Ticker...",
     index=0
 )
 
 if stock_choice == "CUSTOM":
     custom_input = st.sidebar.text_input(
         "Enter Stock Ticker Symbol:",
-        value="PLTR",
-        help="Type any valid US stock or ETF ticker (e.g. COIN, BABA, JPM, DIS, ARM, SMCI, NFLX)"
+        value="WIPRO.NS",
+        help="Type any valid ticker. NSE stocks need a '.NS' suffix (e.g. WIPRO.NS, TATASTEEL.NS), BSE needs '.BO'. US tickers need no suffix (e.g. COIN, JPM, DIS)."
     ).strip().upper()
-    selected_company = custom_input if custom_input else "AAPL"
+    selected_company = custom_input if custom_input else "RELIANCE.NS"
 else:
     selected_company = stock_choice
 
+currency = get_currency_symbol(selected_company)
+
 # Live Feed Toggle & Controls
 st.sidebar.markdown("---")
-st.sidebar.subheader("📡 Feed Configuration")
-live_mode = st.sidebar.toggle("⚡ Real-Time Market Feed", value=True, help="Fetch live quotes and headlines from Yahoo Finance API")
+st.sidebar.subheader("Feed Configuration")
+live_mode = st.sidebar.toggle("Real-Time Market Feed", value=True, help="Fetch live quotes and headlines from Yahoo Finance API")
 
 live_news_list = []
 latest_fetch_time = None
@@ -533,7 +574,7 @@ if is_preloaded:
             company_df = company_hist
     else:
         company_df = company_hist
-        st.sidebar.markdown('<span class="static-badge">💾 STATIC ARCHIVE</span>', unsafe_allow_html=True)
+        st.sidebar.markdown('<span class="static-badge">STATIC ARCHIVE</span>', unsafe_allow_html=True)
 else:
     # On-Demand Live Fetch for any user-selected stock in the world
     with st.spinner(f"Fetching real-time market data for {selected_company}..."):
@@ -543,11 +584,11 @@ else:
             is_live_active = True
             st.sidebar.markdown(f'<span class="live-badge"><span class="live-dot"></span> LIVE ON-DEMAND ({len(company_df)} sessions)</span>', unsafe_allow_html=True)
         else:
-            st.sidebar.error(f"❌ Ticker '{selected_company}' not found. Falling back to AAPL.")
+            st.sidebar.error(f"Ticker '{selected_company}' not found. Falling back to AAPL.")
             selected_company = "AAPL"
             company_df = df_all[df_all["company"] == "AAPL"].sort_values("Date")
 
-if st.sidebar.button("🔄 Force Refresh Feed", use_container_width=True, help="Clear cache and fetch newest quotes"):
+if st.sidebar.button("Force Refresh Feed", use_container_width=True, help="Clear cache and fetch newest quotes"):
     fetch_live_market_and_news.clear()
     fetch_full_ticker_data.clear()
     st.rerun()
@@ -581,6 +622,13 @@ company_df["MACD"] = company_df["EMA12"] - company_df["EMA26"]
 company_df["MACD_Signal"] = company_df["MACD"].ewm(span=9, adjust=False).mean()
 company_df["MACD_Hist"] = company_df["MACD"] - company_df["MACD_Signal"]
 
+latest_row = company_df.iloc[-1]
+latest_price = latest_row["Close"]
+latest_rsi = latest_row["RSI"]
+latest_vol = latest_row["volatility"]
+latest_sent = latest_row["daily_sentiment_score"]
+latest_date_str = latest_row["Date"].strftime("%b %d, %Y")
+
 # Date Range Filter in Sidebar (Default: Previous 1 month from latest date)
 st.sidebar.markdown("---")
 min_date = company_df["Date"].min().to_pydatetime()
@@ -588,7 +636,7 @@ max_date = company_df["Date"].max().to_pydatetime()
 default_start_date = max(min_date, max_date - timedelta(days=30))
 
 date_range = st.sidebar.date_input(
-    "📅 Date Range",
+    "Date Range",
     value=(default_start_date, max_date),
     min_value=min_date,
     max_value=max_date,
@@ -602,21 +650,6 @@ if isinstance(date_range, tuple) and len(date_range) == 2:
 else:
     filtered_df = company_df
 
-latest_row = company_df.iloc[-1]
-latest_price = latest_row["Close"]
-latest_rsi = latest_row["RSI"]
-latest_vol = latest_row["volatility"]
-latest_sent = latest_row["daily_sentiment_score"]
-latest_date_str = latest_row["Date"].strftime("%b %d, %Y")
-
-st.sidebar.markdown("---")
-st.sidebar.subheader("📌 Latest Market Snapshot")
-st.sidebar.metric("Last Close", f"${latest_price:.2f}", f"{latest_row['daily_return']*100:+.2f}%")
-st.sidebar.metric("Session Date", latest_date_str)
-st.sidebar.metric("RSI (14)", f"{latest_rsi:.1f}")
-st.sidebar.metric("Volatility (20D)", f"{latest_vol:.3f}")
-st.sidebar.metric("Sentiment Score", f"{latest_sent:+.3f}")
-
 # ==========================================
 # MAIN HEADER & OVERVIEW CARDS
 # ==========================================
@@ -624,7 +657,7 @@ company_display = get_company_display_name(selected_company)
 header_badge = (
     f'<div class="live-badge"><span class="live-dot"></span> LIVE DATA • {latest_date_str}</div>'
     if is_live_active else
-    f'<div class="static-badge">💾 ARCHIVED DATA • {latest_date_str}</div>'
+    f'<div class="static-badge">ARCHIVED DATA • {latest_date_str}</div>'
 )
 
 st.markdown(
@@ -644,93 +677,109 @@ st.markdown(
     unsafe_allow_html=True
 )
 
-# Top Metrics Row
+st.markdown("<div style='margin-top: 1.75rem;'></div>", unsafe_allow_html=True)
+
+# ==========================================
+# LATEST MARKET SNAPSHOT
+# ==========================================
+st.subheader("Latest Market Snapshot")
+snap1, snap2, snap3, snap4, snap5 = st.columns(5)
+snap1.metric("Last Close", f"{currency}{latest_price:.2f}", f"{latest_row['daily_return']*100:+.2f}%")
+snap2.metric("Session Date", latest_row["Date"].strftime("%d %b %y"))
+snap3.metric("RSI (14)", f"{latest_rsi:.1f}")
+snap4.metric("Volatility (20D)", f"{latest_vol:.3f}")
+snap5.metric("Sentiment Score", f"{latest_sent:+.3f}")
+st.markdown("<div style='margin-bottom: 1.75rem;'></div>", unsafe_allow_html=True)
+
+# Top Metrics Row (rendered inside each tab, right under the tab bar)
 X_latest = pd.DataFrame([latest_row[FEATURE_COLUMNS]], columns=FEATURE_COLUMNS)
 pred = model.predict(X_latest)[0]
 prob = model.predict_proba(X_latest)[0][1]
 
-col1, col2, col3, col4 = st.columns(4)
-with col1:
-    direction_badge = '<span class="badge badge-bullish">BULLISH (UP)</span>' if pred == 1 else '<span class="badge badge-bearish">BEARISH (DOWN)</span>'
-    st.markdown(
-        f"""
-        <div class="metric-card">
-            <div class="metric-title">Next-Day Direction</div>
-            <div class="metric-value">{direction_badge}</div>
-            <div class="metric-sub" style="color:#9ca3af;">Model Target Signal</div>
-        </div>
-        """,
-        unsafe_allow_html=True
-    )
-
-with col2:
-    st.markdown(
-        f"""
-        <div class="metric-card">
-            <div class="metric-title">Bullish Confidence</div>
-            <div class="metric-value">{prob:.1%}</div>
-            <div class="metric-sub" style="color: {'#34d399' if prob >= 0.5 else '#f87171'};">
-                {'High Upside Probability' if prob >= 0.5 else 'Downside Bias'}
+def render_top_metrics():
+    col1, col2, col3, col4 = st.columns(4)
+    with col1:
+        direction_badge = '<span class="badge badge-bullish">BULLISH (UP)</span>' if pred == 1 else '<span class="badge badge-bearish">BEARISH (DOWN)</span>'
+        st.markdown(
+            f"""
+            <div class="metric-card">
+                <div class="metric-title">Next-Day Direction</div>
+                <div class="metric-value">{direction_badge}</div>
+                <div class="metric-sub" style="color:#9ca3af;">Model Target Signal</div>
             </div>
-        </div>
-        """,
-        unsafe_allow_html=True
-    )
+            """,
+            unsafe_allow_html=True
+        )
 
-with col3:
-    rsi_color = '#f87171' if latest_rsi > 70 else ('#34d399' if latest_rsi < 30 else '#00f2fe')
-    rsi_status = 'Overbought' if latest_rsi > 70 else ('Oversold' if latest_rsi < 30 else 'Neutral Range')
-    st.markdown(
-        f"""
-        <div class="metric-card">
-            <div class="metric-title">Technical RSI (14)</div>
-            <div class="metric-value" style="color:{rsi_color};">{latest_rsi:.1f}</div>
-            <div class="metric-sub" style="color:{rsi_color};">{rsi_status}</div>
-        </div>
-        """,
-        unsafe_allow_html=True
-    )
+    with col2:
+        st.markdown(
+            f"""
+            <div class="metric-card">
+                <div class="metric-title">Bullish Confidence</div>
+                <div class="metric-value">{prob:.1%}</div>
+                <div class="metric-sub" style="color: {'#34d399' if prob >= 0.5 else '#f87171'};">
+                    {'High Upside Probability' if prob >= 0.5 else 'Downside Bias'}
+                </div>
+            </div>
+            """,
+            unsafe_allow_html=True
+        )
 
-with col4:
-    sent_color = '#34d399' if latest_sent > 0.05 else ('#f87171' if latest_sent < -0.05 else '#9ca3af')
-    sent_label = 'Positive Signal' if latest_sent > 0.05 else ('Negative Signal' if latest_sent < -0.05 else 'Neutral / Low Volume')
-    st.markdown(
-        f"""
-        <div class="metric-card">
-            <div class="metric-title">FinBERT Daily Score</div>
-            <div class="metric-value" style="color:{sent_color};">{latest_sent:+.3f}</div>
-            <div class="metric-sub" style="color:{sent_color};">{sent_label}</div>
-        </div>
-        """,
-        unsafe_allow_html=True
-    )
+    with col3:
+        rsi_color = '#f87171' if latest_rsi > 70 else ('#34d399' if latest_rsi < 30 else '#00f2fe')
+        rsi_status = 'Overbought' if latest_rsi > 70 else ('Oversold' if latest_rsi < 30 else 'Neutral Range')
+        st.markdown(
+            f"""
+            <div class="metric-card">
+                <div class="metric-title">Technical RSI (14)</div>
+                <div class="metric-value" style="color:{rsi_color};">{latest_rsi:.1f}</div>
+                <div class="metric-sub" style="color:{rsi_color};">{rsi_status}</div>
+            </div>
+            """,
+            unsafe_allow_html=True
+        )
+
+    with col4:
+        sent_color = '#34d399' if latest_sent > 0.05 else ('#f87171' if latest_sent < -0.05 else '#9ca3af')
+        sent_label = 'Positive Signal' if latest_sent > 0.05 else ('Negative Signal' if latest_sent < -0.05 else 'Neutral / Low Volume')
+        st.markdown(
+            f"""
+            <div class="metric-card">
+                <div class="metric-title">FinBERT Daily Score</div>
+                <div class="metric-value" style="color:{sent_color};">{latest_sent:+.3f}</div>
+                <div class="metric-sub" style="color:{sent_color};">{sent_label}</div>
+            </div>
+            """,
+            unsafe_allow_html=True
+        )
 
 # ==========================================
 # MAIN TABS NAVIGATION
 # ==========================================
 tab_analytics, tab_news, tab_model, tab_simulator = st.tabs([
-    "📊 Market & Price Analytics",
-    "📰 News Intelligence & FinBERT",
-    "🧠 Model & SHAP Explainability",
-    "🧪 Scenario Simulator & Live NLP"
+    "Market & Price Analytics",
+    "News Intelligence & FinBERT",
+    "Model & SHAP Explainability",
+    "Scenario Simulator & Live NLP"
 ])
 
 # ------------------------------------------
 # TAB 1: MARKET & PRICE ANALYTICS
 # ------------------------------------------
 with tab_analytics:
-    st.subheader(f"📊 {selected_company} — Market Price & Technical Analytics")
+    render_top_metrics()
+    st.subheader(f"{selected_company} — Market Price & Technical Analytics")
 
     # Modular Chart Selection Options
     chart_view = st.radio(
-        "📈 Select Technical View:",
+        "Select Technical View:",
         options=[
-            "💵 Price & Daily Change (Previous Close vs Today)",
-            "🕯️ Candlestick & Moving Averages",
-            "🌊 Bollinger Bands (Volatility Channel)",
-            "📊 Trading Volume Analysis",
-            "📉 MACD Momentum Oscillator",
-            "🎛️ Full Multi-Panel Studio (All Indicators)"
+            "Price & Daily Change (Previous Close vs Today)",
+            "️ Candlestick & Moving Averages",
+            "Bollinger Bands (Volatility Channel)",
+            "Trading Volume Analysis",
+            "MACD Momentum Oscillator",
+            "️ Full Multi-Panel Studio (All Indicators)"
         ],
         index=0,  # Default: Previous Close vs Today's Price
         horizontal=True
@@ -759,12 +808,12 @@ with tab_analytics:
     # ----------------------------------------------------
     # VIEW 1 (DEFAULT): Previous Close vs Today's Current Price
     # ----------------------------------------------------
-    if chart_view == "💵 Price & Daily Change (Previous Close vs Today)":
+    if chart_view == "Price & Daily Change (Previous Close vs Today)":
         c_p1, c_p2, c_p3, c_p4 = st.columns(4)
-        c_p1.metric("📅 Previous Day Close", f"${prev_price:.2f}", f"Session: {prev_date}")
-        c_p2.metric("⚡ Current / Today Price", f"${today_price:.2f}", f"{change_sign}{diff_dollar:.2f} ({change_sign}{diff_pct:.2f}%)")
-        c_p3.metric("🎯 Today Range (High / Low)", f"${float(today_row['High']):.2f} / ${float(today_row['Low']):.2f}")
-        c_p4.metric("🔔 Today's Open Price", f"${float(today_row['Open']):.2f}", f"Vol: {int(today_row['Volume']):,}")
+        c_p1.metric("Previous Day Close", f"{currency}{prev_price:.2f}", f"Session: {prev_date}")
+        c_p2.metric("Current / Today Price", f"{currency}{today_price:.2f}", f"{change_sign}{diff_dollar:.2f} ({change_sign}{diff_pct:.2f}%)")
+        c_p3.metric("Today Range (High / Low)", f"{currency}{float(today_row['High']):.2f} / {currency}{float(today_row['Low']):.2f}")
+        c_p4.metric("Today's Open Price", f"{currency}{float(today_row['Open']):.2f}", f"Vol: {int(today_row['Volume']):,}")
 
         fig_price = go.Figure()
 
@@ -787,7 +836,7 @@ with tab_analytics:
             name="Daily Close",
             line=dict(color="#00f2fe", width=2.5),
             marker=dict(size=5, color="#00f2fe", line=dict(width=1, color="#ffffff")),
-            hovertemplate="<b>Date</b>: %{x|%b %d, %Y}<br><b>Close</b>: $%{y:.2f}<extra></extra>"
+            hovertemplate="<b>Date</b>: %{x|%b %d, %Y}<br><b>Close</b>: " + currency + "%{y:.2f}<extra></extra>"
         ))
 
         # Horizontal Marker for Previous Close
@@ -796,7 +845,7 @@ with tab_analytics:
             line_dash="dash",
             line_color="#f59e0b",
             line_width=1.5,
-            annotation_text=f"Prev Close: ${prev_price:.2f} ({prev_date})",
+            annotation_text=f"Prev Close: {currency}{prev_price:.2f} ({prev_date})",
             annotation_position="top left",
             annotation_font_color="#f59e0b",
             annotation_font_size=11
@@ -808,14 +857,14 @@ with tab_analytics:
             line_dash="dot",
             line_color=change_color,
             line_width=2,
-            annotation_text=f"Current: ${today_price:.2f} ({change_sign}{diff_pct:.2f}%)",
+            annotation_text=f"Current: {currency}{today_price:.2f} ({change_sign}{diff_pct:.2f}%)",
             annotation_position="bottom right",
             annotation_font_color=change_color,
             annotation_font_size=12
         )
 
         fig_price.update_layout(
-            title=f"{selected_company} — Price Movement (Prev Close: ${prev_price:.2f} ➔ Today: ${today_price:.2f})",
+            title=f"{selected_company} — Price Movement (Prev Close: {currency}{prev_price:.2f} ➔ Today: {currency}{today_price:.2f})",
             template="plotly_dark",
             paper_bgcolor="rgba(0,0,0,0)",
             plot_bgcolor="rgba(19, 24, 34, 0.5)",
@@ -823,9 +872,9 @@ with tab_analytics:
             margin=dict(l=20, r=20, t=50, b=20),
             xaxis_title="Date",
             yaxis=dict(
-                title="Price (USD)",
+                title=f"Price ({'INR' if currency == '₹' else 'USD'})",
                 range=[y_min, y_max] if y_min is not None else None,
-                tickprefix="$",
+                tickprefix=currency,
                 gridcolor="rgba(255, 255, 255, 0.06)"
             ),
             xaxis=dict(
@@ -838,7 +887,7 @@ with tab_analytics:
     # ----------------------------------------------------
     # VIEW 2: Candlestick & Moving Averages
     # ----------------------------------------------------
-    elif chart_view == "🕯️ Candlestick & Moving Averages":
+    elif chart_view == "️ Candlestick & Moving Averages":
         c_opt1, c_opt2 = st.columns([1, 1])
         with c_opt1:
             show_ma5 = st.checkbox("Show 5-Day Moving Average (MA5)", value=True)
@@ -876,7 +925,7 @@ with tab_analytics:
     # ----------------------------------------------------
     # VIEW 3: Bollinger Bands
     # ----------------------------------------------------
-    elif chart_view == "🌊 Bollinger Bands (Volatility Channel)":
+    elif chart_view == "Bollinger Bands (Volatility Channel)":
         fig_bb = go.Figure()
         fig_bb.add_trace(go.Scatter(x=filtered_df["Date"], y=filtered_df["Close"], name="Close Price", line=dict(color="#ffffff", width=2)))
         fig_bb.add_trace(go.Scatter(x=filtered_df["Date"], y=filtered_df["Upper_Band"], name="Upper Band", line=dict(color="rgba(168, 85, 247, 0.7)", width=1.2, dash="dot")))
@@ -897,7 +946,7 @@ with tab_analytics:
     # ----------------------------------------------------
     # VIEW 4: Trading Volume Analysis
     # ----------------------------------------------------
-    elif chart_view == "📊 Trading Volume Analysis":
+    elif chart_view == "Trading Volume Analysis":
         colors_vol = ["#10b981" if c >= o else "#ef4444" for c, o in zip(filtered_df["Close"], filtered_df["Open"])]
         vol_ma = filtered_df["Volume"].rolling(20, min_periods=1).mean()
 
@@ -919,7 +968,7 @@ with tab_analytics:
     # ----------------------------------------------------
     # VIEW 5: MACD Momentum Oscillator
     # ----------------------------------------------------
-    elif chart_view == "📉 MACD Momentum Oscillator":
+    elif chart_view == "MACD Momentum Oscillator":
         fig_macd = go.Figure()
         fig_macd.add_trace(go.Scatter(x=filtered_df["Date"], y=filtered_df["MACD"], name="MACD (12, 26)", line=dict(color="#00f2fe", width=1.8)))
         fig_macd.add_trace(go.Scatter(x=filtered_df["Date"], y=filtered_df["MACD_Signal"], name="Signal (9)", line=dict(color="#f43f5e", width=1.8)))
@@ -977,7 +1026,8 @@ with tab_analytics:
 # TAB 2: NEWS INTELLIGENCE & FINBERT
 # ------------------------------------------
 with tab_news:
-    st.subheader(f"📰 {selected_company} — FinBERT Financial News Intelligence")
+    render_top_metrics()
+    st.subheader(f"{selected_company} — FinBERT Financial News Intelligence")
 
     company_name = POPULAR_STOCKS.get(selected_company, selected_company)
     matched_hist = df_news_all[
@@ -1040,7 +1090,7 @@ with tab_news:
                 badge_html = f'<span class="badge badge-neutral">NEUTRAL ({neu_p:.1%})</span>'
 
             live_badge_html = (
-                '<span style="background: rgba(0, 242, 254, 0.15); color: #00f2fe; border: 1px solid rgba(0, 242, 254, 0.4); padding: 2px 8px; border-radius: 9999px; font-size: 0.72rem; font-weight: 700; margin-left: 8px;">⚡ LIVE WIRE</span>'
+                '<span style="background: rgba(0, 242, 254, 0.15); color: #00f2fe; border: 1px solid rgba(0, 242, 254, 0.4); padding: 2px 8px; border-radius: 9999px; font-size: 0.72rem; font-weight: 700; margin-left: 8px;">LIVE WIRE</span>'
                 if is_live_article else ''
             )
 
@@ -1082,12 +1132,13 @@ with tab_news:
 # TAB 3: MODEL & SHAP EXPLAINABILITY
 # ------------------------------------------
 with tab_model:
-    st.subheader("🧠 Model Prediction & SHAP Feature Attribution")
+    render_top_metrics()
+    st.subheader("Model Prediction & SHAP Feature Attribution")
     
     col_g1, col_g2 = st.columns([1, 1.2])
 
     with col_g1:
-        st.markdown("### 🎯 Model Probability Gauge")
+        st.markdown("### Model Probability Gauge")
         
         fig_gauge = go.Figure(go.Indicator(
             mode="gauge+number+delta",
@@ -1127,7 +1178,7 @@ with tab_model:
         )
 
     with col_g2:
-        st.markdown("### 📊 SHAP Feature Impact Waterfall")
+        st.markdown("### SHAP Feature Impact Waterfall")
         
         shap_vals = explainer.shap_values(X_latest)[0]
         
@@ -1159,25 +1210,26 @@ with tab_model:
         st.plotly_chart(fig_shap, width='stretch', config={'displayModeBar': 'hover'})
 
     st.markdown("---")
-    st.subheader("📋 Latest Input Feature Ranking & Values")
+    st.subheader("Latest Input Feature Ranking & Values")
     st.dataframe(shap_df.sort_values("SHAP Value", key=abs, ascending=False), width='stretch')
 
 # ------------------------------------------
 # TAB 4: SCENARIO SIMULATOR & LIVE NLP
 # ------------------------------------------
 with tab_simulator:
-    st.subheader("🧪 Interactive Scenario Simulator & Live FinBERT NLP")
+    render_top_metrics()
+    st.subheader("Interactive Scenario Simulator & Live FinBERT NLP")
 
     col_sim1, col_sim2 = st.columns([1, 1])
 
     with col_sim1:
-        st.markdown("### 📰 1. Live FinBERT Sentiment Tester")
+        st.markdown("### 1. Live FinBERT Sentiment Tester")
         st.write("Enter a custom market headline or earnings announcement to score its sentiment in real-time using ProsusAI/finbert.")
 
         default_headline = f"{selected_company} announces quarterly revenue exceeding analyst expectations with record AI demand."
         headline_input = st.text_area("Custom Market Headline", value=default_headline, height=100)
 
-        if st.button("🚀 Analyze Headline Sentiment", type="primary"):
+        if st.button("Analyze Headline Sentiment", type="primary"):
             with st.spinner("Running FinBERT transformer model..."):
                 tokenizer, finbert_model = load_finbert()
                 res = analyze_text_finbert(headline_input, tokenizer, finbert_model)
@@ -1200,7 +1252,7 @@ with tab_simulator:
             st.success("Analysis complete! Score ready for scenario testing.")
 
     with col_sim2:
-        st.markdown("### 🎛️ 2. What-If Scenario Predictor")
+        st.markdown("### ️ 2. What-If Scenario Predictor")
         st.write("Adjust indicators to see how model predictions & SHAP attributions change dynamically.")
 
         sim_sent = st.session_state.get("sim_sentiment", float(latest_row["daily_sentiment_score"]))
@@ -1230,7 +1282,7 @@ with tab_simulator:
         st.markdown("#### Scenario Output:")
         c1, c2 = st.columns(2)
         with c1:
-            st.metric("Predicted Direction", "📈 UP" if sim_pred == 1 else "📉 DOWN")
+            st.metric("Predicted Direction", "UP" if sim_pred == 1 else "DOWN")
         with c2:
             st.metric("Bullish Probability", f"{sim_prob:.1%}")
 
