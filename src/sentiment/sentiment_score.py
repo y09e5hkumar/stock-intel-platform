@@ -68,6 +68,3 @@ if __name__ == "__main__":
     daily_sentiment = aggregate_daily_sentiment(scored)
     daily_sentiment.to_csv("data/processed/daily_sentiment.csv", index=False)
     print(f"Saved {len(daily_sentiment)} daily sentiment rows -> data/processed/daily_sentiment.csv")
-
-if __name__ == "__main__":
-    score_all_news()

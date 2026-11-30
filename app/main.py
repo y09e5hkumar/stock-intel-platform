@@ -19,6 +19,9 @@ from plotly.subplots import make_subplots
 import yfinance as yf
 from datetime import datetime, timedelta
 
+
+
+
 # ==========================================
 # PAGE CONFIGURATION & STYLING
 # ==========================================
@@ -267,6 +270,14 @@ CUSTOM_CSS = """
 """
 st.markdown(CUSTOM_CSS, unsafe_allow_html=True)
 
+
+
+
+
+
+
+
+
 # ==========================================
 # CONSTANTS & RESOURCE LOADERS
 # ==========================================
@@ -311,6 +322,8 @@ POPULAR_STOCKS = {
     "SPY": "S&P 500 ETF",
     "QQQ": "Invesco QQQ",
 }
+
+
 
 def get_company_display_name(ticker: str) -> str:
     return POPULAR_STOCKS.get(ticker, ticker)
@@ -518,6 +531,13 @@ explainer = shap.TreeExplainer(model)
 import torch
 torch.set_num_threads(1)
 
+
+
+
+
+
+
+
 # ==========================================
 # SIDEBAR CONTROLS
 # ==========================================
@@ -655,6 +675,9 @@ if isinstance(date_range, tuple) and len(date_range) == 2:
 else:
     filtered_df = company_df
 
+
+
+
 # ==========================================
 # MAIN HEADER & OVERVIEW CARDS
 # ==========================================
@@ -683,6 +706,9 @@ st.markdown(
 )
 
 st.markdown("<div style='margin-top: 1.75rem;'></div>", unsafe_allow_html=True)
+
+
+
 
 # ==========================================
 # LATEST MARKET SNAPSHOT
