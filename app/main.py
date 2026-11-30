@@ -578,13 +578,18 @@ if is_preloaded:
 else:
     # On-Demand Live Fetch for any user-selected stock in the world
     with st.spinner(f"Fetching real-time market data for {selected_company}..."):
-        custom_df, live_news_list = fetch_full_ticker_data(selected_company)
+        try:
+            custom_df, live_news_list = fetch_full_ticker_data(selected_company)
+        except Exception as e:
+            st.sidebar.warning(f"Live fetch notice: {e}")
+            custom_df, live_news_list = pd.DataFrame(), []
+
         if not custom_df.empty:
             company_df = custom_df.sort_values("Date")
             is_live_active = True
             st.sidebar.markdown(f'<span class="live-badge"><span class="live-dot"></span> LIVE ON-DEMAND ({len(company_df)} sessions)</span>', unsafe_allow_html=True)
         else:
-            st.sidebar.error(f"Ticker '{selected_company}' not found. Falling back to AAPL.")
+            st.sidebar.error(f"Ticker '{selected_company}' not found or unavailable right now. Falling back to AAPL.")
             selected_company = "AAPL"
             company_df = df_all[df_all["company"] == "AAPL"].sort_values("Date")
 
